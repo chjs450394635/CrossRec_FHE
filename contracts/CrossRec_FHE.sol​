@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { FHE, euint32, ebool } from "@fhevm/solidity/lib/FHE.sol";
+import { SepoliaConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
+
+contract CrossRec_FHE is SepoliaConfig {
+    struct EncryptedUserPreference {
+        uint256 userId;
+        euint32 encryptedMovieScore;    // Encrypted movie preference score
+        euint32 encryptedGameScore;      // Encrypted game preference score
+        euint32 encryptedMusicScore;     // Encrypted music preference score
+        uint256 lastUpdate;
+    }
+    
+    struct DecryptedRecommendation {
+        string movieRecommendation;
+        string gameRecommendation;
+        string musicRecommendation;
+        bool isRevealed;
+    }
+
+    uint256 public userCount;
+    mapping(uint256 => EncryptedUserPreference) public encryptedPreferences;
+    mapping(uint256 => DecryptedRecommendation) public decryptedRecommendations;
+    
+    mapping(string => euint32) private encryptedGenreCount;
+    string[] private genreList;
+    
+    mapping(uint256 => uint256) private requestToUserId;
+    
+    event PreferenceSubmitted(uint256 indexed userId, uint256 timestamp);
+    event RecommendationRequested(uint256 indexed userId);
+    event RecommendationGenerated(uint256 indexed userId);
+    
+    modifier onlyUser(uint256 userId) {
+        _;
+    }
+    
+    function submitEncryptedPreference(
+        euint32 movieScore,
+        euint32 gameScore,
+        euint32 musicScore
+    ) public {
+        userCount += 1;
+        uint256 newId = userCount;
+        
+        encryptedPreferences[newId] = EncryptedUserPreference({
+            userId: newId,
+            encryptedMovieScore: movieScore,
+            encryptedGameScore: gameScore,
+            encryptedMusicScore: musicScore,
+            lastUpdate: block.timestamp
+        });
+        
+        decryptedRecommendations[newId] = DecryptedRecommendation({
+            movieRecommendation: "",
+            gameRecommendation: "",
+            musicRecommendation: "",
+            isRevealed: false
+        });
+        
+        emit PreferenceSubmitted(newId, block.timestamp);
+    }
+    
+    function requestRecommendation(uint256 userId) public onlyUser(userId) {
+        EncryptedUserPreference storage pref = encryptedPreferences[userId];
+        require(!decryptedRecommendations[userId].isRevealed, "Already revealed");
+        
+        bytes32[] memory ciphertexts = new bytes32[](3);
+        ciphertexts[0] = FHE.toBytes32(pref.encryptedMovieScore);
+        ciphertexts[1] = FHE.toBytes32(pref.encryptedGameScore);
+        ciphertexts[2] = FHE.toBytes32(pref.encryptedMusicScore);
+        
+        uint256 reqId = FHE.requestDecryption(ciphertexts, this.generateRecommendation.selector);
+        requestToUserId[reqId] = userId;
+        
+        emit RecommendationRequested(userId);
+    }
+    
+    function generateRecommendation(
+        uint256 requestId,
+        bytes memory cleartexts,
+        bytes memory proof
+    ) public {
+        uint256 userId = requestToUserId[requestId];
+        require(userId != 0, "Invalid request");
+        
+        DecryptedRecommendation storage rec = decryptedRecommendations[userId];
+        require(!rec.isRevealed, "Already revealed");
+        
+        FHE.checkSignatures(requestId, cleartexts, proof);
+        
+        uint32[] memory scores = abi.decode(cleartexts, (uint32[]));
+        
+        rec.movieRecommendation = _getMovieRecommendation(scores[0]);
+        rec.gameRecommendation = _getGameRecommendation(scores[1]);
+        rec.musicRecommendation = _getMusicRecommendation(scores[2]);
+        rec.isRevealed = true;
+        
+        emit RecommendationGenerated(userId);
+    }
+    
+    function getRecommendation(uint256 userId) public view returns (
+        string memory movieRec,
+        string memory gameRec,
+        string memory musicRec,
+        bool isRevealed
+    ) {
+        DecryptedRecommendation storage r = decryptedRecommendations[userId];
+        return (r.movieRecommendation, r.gameRecommendation, r.musicRecommendation, r.isRevealed);
+    }
+    
+    function _getMovieRecommendation(uint32 score) private pure returns (string memory) {
+        if (score > 80) return "Sci-Fi Blockbuster";
+        if (score > 60) return "Action Adventure";
+        if (score > 40) return "Drama";
+        return "Documentary";
+    }
+    
+    function _getGameRecommendation(uint32 score) private pure returns (string memory) {
+        if (score > 80) return "Open-World RPG";
+        if (score > 60) return "First-Person Shooter";
+        if (score > 40) return "Puzzle Game";
+        return "Casual Mobile Game";
+    }
+    
+    function _getMusicRecommendation(uint32 score) private pure returns (string memory) {
+        if (score > 80) return "Electronic Dance";
+        if (score > 60) return "Rock";
+        if (score > 40) return "Pop";
+        return "Classical";
+    }
+    
+    function updateEncryptedGenreCount(string memory genre, euint32 value) public {
+        if (!FHE.isInitialized(encryptedGenreCount[genre])) {
+            encryptedGenreCount[genre] = value;
+            genreList.push(genre);
+        } else {
+            encryptedGenreCount[genre] = FHE.add(encryptedGenreCount[genre], value);
+        }
+    }
+    
+    function getEncryptedGenreCount(string memory genre) public view returns (euint32) {
+        return encryptedGenreCount[genre];
+    }
+}
